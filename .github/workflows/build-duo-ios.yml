@@ -1,0 +1,161 @@
+name: Build Xenith Switch iOS (iPhone Duo)
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "Bundle identifier for the unsigned IPA"
+        required: false
+        default: "org.xenith.ios.switch"
+      display_name:
+        description: "App display name"
+        required: false
+        default: "Xenith Switch"
+      deployment_target:
+        description: "Minimum iOS deployment target"
+        required: false
+        default: "26.0"
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    name: Build Unsigned Xenith Switch IPA (arm64)
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select newest available Xcode
+        run: |
+          echo "=== Available Xcode installations ==="
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          NEWEST_XCODE=$(python3 -c '
+          import glob, re
+          apps = glob.glob("/Applications/Xcode*.app")
+          def key(p):
+              nums = [int(x) for x in re.findall(r"\d+", p)]
+              return (nums if nums else [0], "beta" not in p.lower(), p)
+          print(sorted(apps, key=key)[-1] if apps else "")
+          ')
+          if [ -n "$NEWEST_XCODE" ] && [ -d "$NEWEST_XCODE/Contents/Developer" ]; then
+            echo "Selecting: $NEWEST_XCODE"
+            sudo xcode-select -s "$NEWEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Install build tools via Homebrew
+        run: |
+          brew update
+          brew install xcodegen fonttools cmake ninja
+
+      - name: Prepare Python environment with fontTools
+        run: |
+          BREW_FONT_PY="$(brew --prefix fonttools)/libexec/bin/python3"
+          if [ -x "$BREW_FONT_PY" ] && "$BREW_FONT_PY" -c "import fontTools" 2>/dev/null; then
+            FONT_PY="$BREW_FONT_PY"
+          elif python3 -c "import fontTools" 2>/dev/null; then
+            FONT_PY="$(which python3)"
+          else
+            python3 -m venv "$RUNNER_TEMP/font-venv"
+            "$RUNNER_TEMP/font-venv/bin/pip" install --quiet fonttools
+            FONT_PY="$RUNNER_TEMP/font-venv/bin/python3"
+          fi
+          echo "Using FONT_PY=$FONT_PY"
+          "$FONT_PY" -c "import fontTools; print(fontTools.__version__)"
+          echo "FONT_PY=$FONT_PY" >> "$GITHUB_ENV"
+
+      - name: Build libsmb2 (network drives)
+        run: |
+          bash network/build.sh iphoneos
+
+      - name: Build Nintendo Switch native host (XenithSwitch.framework)
+        env:
+          CODE_SIGNING_ALLOWED: "NO"
+        run: |
+          bash switch/build.sh iphoneos local/switch/ios
+          ls -la local/switch/ios/XenithSwitch.framework
+
+      - name: Stage Xenith bundle
+        run: |
+          XENITH_NO_PORTS=1 python3 tools/prepare.py
+
+      - name: Configure and build Xenith iOS app (unsigned)
+        env:
+          CODE_SIGNING_ALLOWED: "NO"
+        run: |
+          TARGET="${{ inputs.deployment_target || '26.0' }}"
+          BUNDLE_ID="${{ inputs.bundle_id || 'org.xenith.ios.switch' }}"
+          DISPLAY_NAME="${{ inputs.display_name || 'Xenith Switch' }}"
+          cmake -S ios-app -B local/build-ios -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$TARGET" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DXENITH_EMULATORS_ONLY=ON \
+            -DXENITH_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            -DXENITH_DISPLAY_NAME="$DISPLAY_NAME"
+          cmake --build local/build-ios --parallel "$(sysctl -n hw.ncpu)"
+
+      - name: Package unsigned IPA with entitlements metadata
+        run: |
+          set -euo pipefail
+          BUNDLE_ID="${{ inputs.bundle_id || 'org.xenith.ios.switch' }}"
+          STAGE="$PWD/local/dist"
+          OUT="$PWD/output"
+          APP="$STAGE/Payload/Xenith.app"
+          rm -rf "$STAGE" "$OUT"
+          mkdir -p "$STAGE/Payload" "$OUT"
+          cp -R local/build-ios/xenith.app "$APP"
+
+          # Verify XenithSwitch.framework is bundled
+          test -d "$APP/Frameworks/XenithSwitch.framework"
+
+          # Strip any existing signatures/profiles
+          find "$APP" -name _CodeSignature -prune -exec rm -rf {} +
+          find "$APP" -name embedded.mobileprovision -delete
+
+          # Ensure frameworks resolve @rpath cleanly (including inside sideloaders/LiveContainer)
+          for binary in "$APP"/Frameworks/*.framework/*; do
+            if [ -f "$binary" ] && otool -L "$binary" 2>/dev/null | tail -n +2 | grep -q "@rpath"; then
+              install_name_tool -add_rpath @loader_path/.. "$binary" 2>/dev/null || true
+            fi
+          done
+
+          # Ad-hoc sign with entitlements metadata so SideStore/AltStore/Sideloadly
+          # preserve Increased Memory Limit & Extended Virtual Addressing on re-sign
+          cat > "$STAGE/entitlements.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>application-identifier</key><string>${BUNDLE_ID}</string>
+            <key>get-task-allow</key><true/>
+            <key>com.apple.developer.kernel.increased-memory-limit</key><true/>
+            <key>com.apple.developer.kernel.extended-virtual-addressing</key><true/>
+          </dict></plist>
+          PLIST
+
+          sign() { codesign -f -s - --timestamp=none --generate-entitlement-der "$@"; }
+          for item in "$APP"/Frameworks/*.dylib "$APP"/Frameworks/*.framework; do
+            [ -e "$item" ] && sign "$item"
+          done
+          sign --entitlements "$STAGE/entitlements.plist" "$APP"
+
+          (cd "$STAGE" && zip -qry "$OUT/Xenith-Switch-Duo-unsigned.ipa" Payload)
+          ls -lh "$OUT/Xenith-Switch-Duo-unsigned.ipa"
+          shasum -a 256 "$OUT/Xenith-Switch-Duo-unsigned.ipa"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Xenith-Switch-Duo-unsigned-ipa
+          path: output/Xenith-Switch-Duo-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
